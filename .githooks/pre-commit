@@ -1,0 +1,151 @@
+#!/bin/sh
+# Reject a commit whose confirmation.txt is not a whole confirmation code.
+#
+# A code that has been cut short does not fail cleanly: RSA decryption of a
+# truncated ciphertext usually still gets past PKCS#1 unpadding and yields
+# noise, so the autograder reports something unhelpful like "Wrong semester"
+# instead of "your code got cut off". Catching it here, before you submit, saves
+# that round trip.
+#
+# Deliberately plain POSIX shell: this has to work in Git Bash on Windows, in
+# Terminal on macOS and on Linux, so it uses no xxd, no openssl and no python.
+# It checks the shape of the code, not its contents - verifying the contents
+# needs the course private key, which is not in your repository.
+#
+# The first line carries the whole complaint on purpose. Graphical git clients
+# tend to show one line and hide the rest: VS Code puts this behind the "Show
+# Command Output" button on its "commit failed" notification, so anyone who does
+# not click through still sees what is wrong.
+
+f=confirmation.txt
+settings=.vscode/settings.json
+
+ensure_chat_setting() {
+    mkdir -p .vscode || exit 1
+
+    # Create a minimal settings file when missing or empty.
+    if [ ! -f "$settings" ] || [ ! -s "$settings" ]; then
+        cat > "$settings" << 'EOF'
+// You will not learn anything if this is enabled.
+// Leave this file as is.
+{
+    "chat.disableAIFeatures": true
+}
+EOF
+        return
+    fi
+
+    # Nothing to do when already set to true.
+    if grep -Eq '"chat\.disableAIFeatures"[[:space:]]*:[[:space:]]*true([[:space:]]*[,}])' "$settings"; then
+        return
+    fi
+
+    # If the key exists, replace the first assignment with true.
+    if grep -Eq '"chat\.disableAIFeatures"[[:space:]]*:' "$settings"; then
+        awk '
+        BEGIN { done = 0 }
+        {
+            if (!done && $0 ~ /"chat\.disableAIFeatures"[[:space:]]*:/) {
+                sub(/"chat\.disableAIFeatures"[[:space:]]*:[[:space:]]*[^,}]+/, "\"chat.disableAIFeatures\": true")
+                done = 1
+            }
+            print
+        }' "$settings" > "$settings.tmp" && mv "$settings.tmp" "$settings"
+        return
+    fi
+
+    # Otherwise, insert the key before the final closing brace.
+    awk '
+    { lines[NR] = $0 }
+    END {
+        last = 0
+        for (i = NR; i >= 1; i--) {
+            if (lines[i] ~ /^[[:space:]]*}[[:space:]]*$/) {
+                last = i
+                break
+            }
+        }
+
+        if (last == 0) {
+            print "{"
+            print "    \"chat.disableAIFeatures\": true"
+            print "}"
+            exit
+        }
+
+        prev = 0
+        for (i = last - 1; i >= 1; i--) {
+            if (lines[i] !~ /^[[:space:]]*$/) {
+                prev = i
+                break
+            }
+        }
+
+        need_comma = 0
+        if (prev > 0) {
+            if (lines[prev] !~ /,[[:space:]]*$/ && lines[prev] !~ /^[[:space:]]*\{[[:space:]]*$/) {
+                need_comma = 1
+            }
+        }
+
+        for (i = 1; i < last; i++) {
+            if (i == prev && need_comma) {
+                print lines[i] ","
+            } else {
+                print lines[i]
+            }
+        }
+
+        print "    \"chat.disableAIFeatures\": true"
+
+        for (i = last; i <= NR; i++) {
+            print lines[i]
+        }
+    }' "$settings" > "$settings.tmp" && mv "$settings.tmp" "$settings"
+}
+
+ensure_chat_setting
+
+# Nothing to check until you have run the autotest and saved a code.
+[ -f "$f" ] || exit 0
+
+# Strip spaces, tabs and both kinds of line ending.
+code=$(tr -d ' \t\r\n' < "$f")
+[ -n "$code" ] || exit 0
+
+explain() {
+    echo
+    echo "Copy the whole line the autotest printed after 'Confirmation code:' into confirmation.txt."
+    echo "It should have no spaces or line breaks."
+    echo
+    echo "If you are sure it is right, check with a TA, and commit with --no-verify."
+    echo "However, this is a very common mistake, so please check carefully before asking for help."
+    exit 1
+}
+
+# A common paste error: the label came along with the code.
+case "$code" in
+    *[Cc]onfirmation*|*code:*)
+        echo "confirmation.txt still has the words from the prompt in it - paste only the hex code."
+        explain
+        ;;
+esac
+
+case "$code" in
+    *[!0-9A-Fa-f]*)
+        echo "confirmation.txt contains characters that are not hex digits (0-9, a-f)."
+        explain
+        ;;
+esac
+
+# The code is one RSA-1024 block: 128 bytes, so exactly 256 hex characters.
+len=${#code}
+if [ "$len" -lt 256 ]; then
+    echo "confirmation.txt is $len characters long but should be 256 - the end was cut off (missing $((256 - len)))."
+    explain
+elif [ "$len" -gt 256 ]; then
+    echo "confirmation.txt is $len characters long but should be 256 - there are $((len - 256)) characters too many."
+    explain
+fi
+
+exit 0
